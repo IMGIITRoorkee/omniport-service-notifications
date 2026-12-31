@@ -47,6 +47,17 @@ class Notification(Model):
         null=True,
     )
 
+    devices_targeted = models.PositiveIntegerField(
+        help_text='Phones and browsers of the people it was meant for',
+        default=0,
+        editable=False,
+    )
+    devices_sent = models.PositiveIntegerField(
+        help_text='How many of those Google accepted it for',
+        default=0,
+        editable=False,
+    )
+
     class Meta:
         ordering = ['-datetime_modified']
 
