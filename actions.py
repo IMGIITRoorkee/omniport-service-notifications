@@ -8,6 +8,7 @@ from notifications.tasks import (
     execute_topic_push,
     execute_users_set_push,
     push_to_endpoints,
+    subset_push,
 )
 from notifications.redisdb import UserNotification
 
@@ -87,10 +88,12 @@ def push_notification(
                 notification_id=notification.id
             ).push()
             if all_endpoints:
-                _ = push_to_endpoints(
+                unsent = push_to_endpoints(
                     notification_id=notification.id,
                     endpoints=all_endpoints,
                 )
+                if unsent:
+                    subset_push.delay(notification.id, unsent)
             logger.info(
                 f'Personal notification #{notification.id} successfully sent'
             )

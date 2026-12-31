@@ -218,6 +218,51 @@ class DirectSendTestCase(unittest.TestCase):
 
         self.assertEqual(sorted(PushEndpoint.fetch(1)), ['alive', 'dead'])
 
+    def test_only_the_tokens_that_failed_for_now_are_sent_to_again(self):
+        for error in (
+                messaging.QuotaExceededError('Too many messages'),
+                exceptions.UnavailableError('Try again later'),
+                exceptions.InternalError('Try again later'),
+        ):
+            with self.subTest(type(error).__name__):
+                stubs.retries.clear()
+                self.send({
+                    'alive': error,
+                    'dead': exceptions.InvalidArgumentError('Invalid'),
+                })
+
+                self.assertEqual(
+                    stubs.retries, [(7, [(1, 'placement-app:b', 'alive')])]
+                )
+
+    def test_every_token_is_sent_to_again_when_the_call_fails(self):
+        with mock.patch.object(
+                messaging, 'send_each_for_multicast',
+                side_effect=exceptions.UnknownError('No access token'),
+        ):
+            tasks.execute_users_set_push(7, [2])
+
+        self.assertEqual(
+            stubs.retries, [(7, [(2, 'placement-app:c', 'elsewhere')])]
+        )
+
+    def test_a_sent_push_is_not_sent_again(self):
+        self.send({'dead': unregistered()})
+
+        self.assertEqual(stubs.retries, [])
+
+    def test_failures_are_logged_without_the_tokens(self):
+        with self.assertLogs('notifications', 'WARNING') as logs:
+            self.send({
+                'alive': messaging.ThirdPartyAuthError('Bad APNs key'),
+                'elsewhere': exceptions.UnavailableError('Try again later'),
+            })
+
+        self.assertEqual(logs.records[0].getMessage(), (
+            'Notification #7 did not reach 2 of 3 tokens: '
+            'ThirdPartyAuthError 1, UnavailableError 1'
+        ))
+
     def test_a_token_replaced_since_the_send_is_kept(self):
         store(1, 'placement-app:a', 'newer')
 
@@ -234,7 +279,9 @@ class DirectSendTestCase(unittest.TestCase):
                 messaging, 'send_each_for_multicast',
                 side_effect=batch_response({'dead': unregistered()})
         ) as send_each_for_multicast:
-            self.assertTrue(tasks.push_to_endpoints(7, ['dead', 'alive']))
+            self.assertEqual(
+                tasks.push_to_endpoints(7, ['dead', 'alive']), []
+            )
 
         self.assertEqual(
             send_each_for_multicast.call_args.args[0].tokens, ['dead', 'alive']
@@ -271,6 +318,29 @@ class DirectSendTestCase(unittest.TestCase):
             sorted(send_each_for_multicast.call_args.args[0].tokens), ['alive', 'dead']
         )
         self.assertEqual(PushEndpoint.fetch(1), ['alive'])
+
+    def test_a_personal_notification_that_failed_is_queued(self):
+        notification = types.SimpleNamespace(id=7, data=None)
+        notification.save = mock.Mock()
+        busy = batch_response({
+            'elsewhere': exceptions.UnavailableError('Try again later')
+        })
+        with mock.patch.object(
+                actions, 'Notification', return_value=notification
+        ), mock.patch.object(
+                messaging, 'send_each_for_multicast', side_effect=busy
+        ) as send_each_for_multicast:
+            actions.push_notification(
+                template='Body',
+                category=Category('placement_and_internship__credits_audit'),
+                is_personalised=True,
+                person=2,
+            )
+
+        self.assertEqual(send_each_for_multicast.call_count, 2)
+        self.assertEqual(
+            stubs.retries, [(7, [(2, 'placement-app:c', 'elsewhere')])]
+        )
 
 
 class PruneTestCase(unittest.TestCase):

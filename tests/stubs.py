@@ -9,6 +9,7 @@ library, with its network calls patched by the tests.
 """
 
 import fnmatch
+import functools
 import importlib
 import logging
 import pathlib
@@ -200,10 +201,30 @@ def _module(name, path=None, **attributes):
     return module
 
 
+class Retry(Exception):
+    """
+    Raised by a task to be run again, with the arguments in `args`
+    """
+
+
+# The arguments that each task asked to be run again with
+retries = []
+
+
 def _task(*args, **kwargs):
     def decorate(function):
-        function.delay = function
-        return function
+        task = functools.partial(
+            function, types.SimpleNamespace(retry=lambda args: Retry(*args))
+        )
+
+        def delay(*args):
+            try:
+                return task(*args)
+            except Retry as retry:
+                retries.append(retry.args)
+
+        task.delay = delay
+        return task
     return decorate
 
 
@@ -284,8 +305,9 @@ _module('notifications.views', path=ROOT / 'views')
 
 fcm = importlib.import_module('notifications.utils.fcm.fcm')
 for name in (
-        'DEAD_TOKEN_ERRORS', 'fcm_push', 'fcm_push_multicast',
-        'fcm_subscribe', 'fcm_unsubscribe', 'fcm_validate',
+        'DEAD_TOKEN_ERRORS', 'RETRY_ERRORS', 'fcm_push',
+        'fcm_push_multicast', 'fcm_subscribe', 'fcm_unsubscribe',
+        'fcm_validate',
 ):
     setattr(fcm_package, name, getattr(fcm, name))
 
@@ -325,6 +347,7 @@ def notification(id, data=None, category=None):
 
 def reset():
     redis.flushall()
+    retries.clear()
     Roots.rows = []
     Subscriptions.rows = []
     Notifications.rows = {}

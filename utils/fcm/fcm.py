@@ -1,7 +1,7 @@
 import os
 import logging
 
-from firebase_admin import messaging
+from firebase_admin import exceptions, messaging
 from django.conf import settings
 
 from notifications.models import Notification
@@ -12,6 +12,13 @@ logger = logging.getLogger('notifications')
 DEAD_TOKEN_ERRORS = (
     messaging.UnregisteredError,
     messaging.SenderIdMismatchError,
+)
+
+# Errors that pass on their own, so the same push can be sent again later
+RETRY_ERRORS = (
+    messaging.QuotaExceededError,
+    exceptions.UnavailableError,
+    exceptions.InternalError,
 )
 
 
