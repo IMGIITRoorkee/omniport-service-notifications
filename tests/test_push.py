@@ -6,12 +6,17 @@ firebase_admin 6.2 or later installed, with
     python -m unittest discover --start-directory tests
 """
 
+import email.message
+import email.utils
 import io
+import time
 import types
 import unittest
 from unittest import mock
 
-from firebase_admin import exceptions, messaging
+import firebase_admin
+import urllib3
+from firebase_admin import credentials, exceptions, messaging
 
 import stubs
 from stubs import (
@@ -252,6 +257,15 @@ class DirectSendTestCase(unittest.TestCase):
                     stubs.retries, [(7, ['alive'])]
                 )
 
+    def test_a_batch_waits_for_the_longest_delay_in_it(self):
+        self.send({
+            'dead': messaging.QuotaExceededError('Too many messages'),
+            'alive': exceptions.UnavailableError('Try again later'),
+        })
+
+        self.assertEqual(stubs.retries, [(7, ['dead', 'alive'])])
+        self.assertGreaterEqual(stubs.waits[-1], 60)
+
     def test_every_token_is_sent_to_again_when_the_call_fails(self):
         with mock.patch.object(
                 messaging, 'send_each_for_multicast',
@@ -343,7 +357,7 @@ class DirectSendTestCase(unittest.TestCase):
                 messaging, 'send_each_for_multicast',
                 side_effect=batch_response({'dead': unregistered()})
         ):
-            self.assertEqual(tasks.push_to_tokens(7, ['dead']), [])
+            self.assertEqual(tasks.push_to_tokens(7, ['dead']), ([], 0))
 
     def test_a_personal_notification_removes_dead_tokens_too(self):
         notification = stubs.notification(7)
@@ -388,6 +402,102 @@ class DirectSendTestCase(unittest.TestCase):
         self.assertEqual(
             stubs.retries, [(7, ['elsewhere'])]
         )
+        self.assertGreaterEqual(stubs.waits[0], 10)
+
+
+class RetryTestCase(unittest.TestCase):
+    """
+    A push that failed for now is sent again when FCM wants it, with the real
+    library reading the answers of FCM
+    """
+
+    def setUp(self):
+        stubs.reset()
+        stubs.notification(7)
+        app = firebase_admin.initialize_app(
+            mock.Mock(spec=credentials.Base), {'projectId': 'project'}
+        )
+        self.addCleanup(firebase_admin.delete_app, app)
+
+    def push(self, status, retry_after=None):
+        """
+        Push while FCM answers everything with the given status, and return
+        the seconds until the push is sent again, or None if it never is
+        """
+
+        def answer(*args, **kwargs):
+            headers = {'Retry-After': retry_after} if retry_after else {}
+            # urllib3 1 reads the headers from msg, and urllib3 2 from headers
+            msg = email.message.Message()
+            for name, value in headers.items():
+                msg[name] = value
+            return urllib3.HTTPResponse(
+                body=io.BytesIO(b'{}'), headers=headers, msg=msg,
+                status=status, preload_content=False,
+            )
+
+        stubs.waits.clear()
+        with mock.patch.object(
+                urllib3.HTTPConnectionPool, '_make_request', side_effect=answer
+        ) as self.requests, mock.patch.object(time, 'sleep'):
+            try:
+                tasks.subset_push(7, ['token'])
+            except stubs.Retry as retry:
+                self.assertEqual(retry.args, (7, ['token']))
+        return stubs.waits[0] if stubs.waits else None
+
+    def test_fcm_decides_how_long_to_wait(self):
+        date = email.utils.formatdate(time.time() + 90, usegmt=True)
+        for status, retry_after, least in (
+                (429, None, 60),
+                (429, '90', 90),
+                (429, date, 85),
+                (429, '1', 10),
+                (429, 'soon', 60),
+                (429, '7200', 600),
+                (500, None, 10),
+                (503, None, 10),
+                (503, '45', 45),
+        ):
+            with self.subTest(status=status, retry_after=retry_after):
+                wait = self.push(status, retry_after)
+
+                self.assertGreaterEqual(wait, least)
+                self.assertLess(wait, least * 1.4)
+
+    def test_a_push_that_fcm_refuses_is_not_sent_again(self):
+        for status in (400, 401, 403, 404):
+            with self.subTest(status):
+                self.assertIsNone(self.push(status))
+
+    def test_the_library_does_not_send_again_by_itself(self):
+        for status, retry_after in ((500, None), (503, '30'), (429, '30')):
+            with self.subTest(status):
+                self.push(status, retry_after)
+
+                self.assertEqual(self.requests.call_count, 1)
+
+    def test_the_wait_doubles_up_to_ten_minutes(self):
+        for retries, least in enumerate((10, 20, 40, 80, 160, 320, 600, 600)):
+            with self.subTest(retries):
+                stubs.request.retries = retries
+                wait = self.push(503)
+
+                self.assertGreaterEqual(wait, least)
+                self.assertLess(wait, least * 1.4)
+
+    def test_two_batches_do_not_wait_equally_long(self):
+        self.assertNotEqual(self.push(503), self.push(503))
+
+    def test_it_gives_up_after_about_an_hour(self):
+        for status in (429, 503):
+            with self.subTest(status):
+                total = 0
+                for retries in range(tasks.subset_push.max_retries):
+                    stubs.request.retries = retries
+                    total += self.push(status)
+
+                self.assertAlmostEqual(total / 60, 60, delta=10)
 
 
 class PruneTestCase(unittest.TestCase):

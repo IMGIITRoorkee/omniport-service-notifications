@@ -1,4 +1,5 @@
 import logging
+import random
 from collections import Counter
 
 from django.db.models import F
@@ -11,9 +12,15 @@ from notifications.utils.fcm import (
     DEAD_TOKEN_ERRORS,
     RETRY_ERRORS,
     fcm_push_multicast,
+    retry_delay,
 )
 from notifications.utils.push_devices import target_tokens
-from notifications.constants import FCM_PUSH_LIMIT
+from notifications.constants import (
+    FCM_MAX_RETRIES,
+    FCM_PUSH_LIMIT,
+    FCM_RETRY_DELAY,
+    FCM_RETRY_DELAY_MAX,
+)
 
 logger = logging.getLogger('notifications')
 
@@ -44,7 +51,8 @@ def push_to_tokens(notification_id, tokens):
     receive a push again
     :param notification_id: Notification id
     :param tokens: List of FCM tokens
-    :return: the tokens that failed for now and can be sent to again
+    :return: the tokens that failed for now and can be sent to again, and the
+    seconds that FCM wants to be left alone before that
     """
 
     # Tasks queued by the previous version hold (person id, field, token)
@@ -52,15 +60,16 @@ def push_to_tokens(notification_id, tokens):
         token if isinstance(token, str) else token[-1] for token in tokens
     ]
     if not tokens:
-        return []
+        return [], 0
 
     response = fcm_push_multicast(
         notification_id=notification_id,
         tokens=tokens,
     )
     if response is None:
-        return tokens
+        return tokens, 0
 
+    delay = 0
     dead, unsent = list(), list()
     errors = Counter()
     for token, result in zip(tokens, response.responses):
@@ -76,6 +85,7 @@ def push_to_tokens(notification_id, tokens):
         errors[type(result.exception).__name__] += 1
         if isinstance(result.exception, RETRY_ERRORS):
             unsent.append(token)
+            delay = max(delay, retry_delay(result.exception))
 
     if errors:
         reasons = ', '.join(
@@ -98,7 +108,20 @@ def push_to_tokens(notification_id, tokens):
             f'Could not record the result of notification #{notification_id}'
         )
 
-    return unsent
+    return unsent, delay
+
+
+def retry_countdown(delay, retries=0):
+    """
+    Double the wait with every retry, with a random part so that the batches
+    that failed together do not come back together
+    :param delay: Seconds that FCM wants to be left alone
+    :param retries: How many times it was sent again already
+    :return: seconds to wait
+    """
+
+    wait = max(delay, FCM_RETRY_DELAY * 2 ** retries)
+    return min(wait, FCM_RETRY_DELAY_MAX) * random.uniform(1, 1.25)
 
 
 def _divide_chunks(tokens):
@@ -129,7 +152,7 @@ def push_to_followers(notification_id):
     bind=True,
     queue='notifications',
     autoretry_for=(Exception,),
-    max_retries=5
+    max_retries=FCM_MAX_RETRIES
 )
 def subset_push(self, notification_id, tokens):
     """
@@ -138,12 +161,15 @@ def subset_push(self, notification_id, tokens):
     :param tokens: List of FCM tokens less than push limit
     :return: success/failure
     """
-    unsent = push_to_tokens(
+    unsent, delay = push_to_tokens(
         notification_id=notification_id,
         tokens=tokens,
     )
     # Only these go again, so that nobody gets the push twice
     if unsent:
-        raise self.retry(args=(notification_id, unsent))
+        raise self.retry(
+            args=(notification_id, unsent),
+            countdown=retry_countdown(delay, self.request.retries),
+        )
 
     return True

@@ -232,20 +232,34 @@ class Retry(Exception):
 # The arguments that each task asked to be run again with
 retries = []
 
+# The seconds that every task put on the queue waits there, if any
+waits = []
 
-def _task(bind=False, **kwargs):
+# What the running task can see of itself
+request = types.SimpleNamespace(retries=0)
+
+
+def _retry(args, countdown):
+    waits.append(countdown)
+    return Retry(*args)
+
+
+def _task(bind=False, max_retries=3, **kwargs):
     def decorate(function):
         task = functools.partial(
-            function, types.SimpleNamespace(retry=lambda args: Retry(*args))
+            function, types.SimpleNamespace(retry=_retry, request=request)
         ) if bind else functools.partial(function)
 
-        def delay(*args):
+        def apply_async(args, countdown=None):
+            waits.append(countdown)
             try:
                 return task(*args)
             except Retry as retry:
                 retries.append(retry.args)
 
-        task.delay = delay
+        task.apply_async = apply_async
+        task.delay = lambda *args: apply_async(args)
+        task.max_retries = max_retries
         return task
     return decorate
 
@@ -377,7 +391,7 @@ _module('notifications.views', path=ROOT / 'views')
 fcm = importlib.import_module('notifications.utils.fcm.fcm')
 for name in (
         'DEAD_TOKEN_ERRORS', 'RETRY_ERRORS', 'fcm_push_multicast',
-        'fcm_validate',
+        'fcm_validate', 'retry_delay',
 ):
     setattr(fcm_package, name, getattr(fcm, name))
 
@@ -430,6 +444,8 @@ def notification(id, data=None, category=None):
 def reset():
     redis.flushall()
     retries.clear()
+    waits.clear()
+    request.retries = 0
     Roots.rows = []
     followers.clear()
     Person.objects.all().delete()

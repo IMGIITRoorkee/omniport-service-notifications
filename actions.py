@@ -7,6 +7,7 @@ from notifications.tasks import (
     execute_users_set_push,
     push_to_followers,
     push_to_tokens,
+    retry_countdown,
     subset_push,
 )
 from notifications.redisdb import UserNotification
@@ -86,12 +87,15 @@ def push_notification(
                 person_id=person,
                 notification_id=notification.id
             ).push()
-            unsent = push_to_tokens(
+            unsent, delay = push_to_tokens(
                 notification_id=notification.id,
                 tokens=target_tokens(notification, [person]),
             )
             if unsent:
-                subset_push.delay(notification.id, unsent)
+                subset_push.apply_async(
+                    (notification.id, unsent),
+                    countdown=retry_countdown(delay),
+                )
             logger.info(
                 f'Personal notification #{notification.id} successfully sent'
             )
