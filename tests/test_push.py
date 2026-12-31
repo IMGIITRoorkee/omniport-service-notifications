@@ -15,7 +15,7 @@ from firebase_admin import exceptions, messaging
 
 import stubs
 from stubs import (
-    Category, PushEndpoint, actions, fcm, prune, serializers, tasks
+    Category, PushDevice, actions, devices, fcm, prune, serializers, tasks
 )
 
 DATA = {
@@ -48,10 +48,11 @@ def unregistered():
     return messaging.UnregisteredError('Requested entity was not found.')
 
 
-def store(person_id, field, token):
-    PushEndpoint(
-        person_id=person_id, session_id=field, endpoint=token
-    ).save()
+def store(person_id, client_identifier, token, app=''):
+    PushDevice.objects.create(
+        person_id=person_id, client_identifier=client_identifier,
+        token=token, app=app,
+    )
 
 
 class PayloadTestCase(unittest.TestCase):
@@ -199,7 +200,7 @@ class DirectSendTestCase(unittest.TestCase):
         with mock.patch.object(
                 messaging, 'send_each_for_multicast', side_effect=batch_response(dead)
         ) as send_each_for_multicast:
-            tasks.execute_users_set_push(7, list(persons))
+            tasks.execute_users_set_push(stubs.notification(7), list(persons))
         return send_each_for_multicast
 
     def test_only_the_given_people_are_sent_to(self):
@@ -216,16 +217,15 @@ class DirectSendTestCase(unittest.TestCase):
         self.send({'dead': unregistered()})
 
         self.assertEqual(
-            PushEndpoint.fetch_fields(1), {'placement-app:b': 'alive'}
+            devices(1), {'placement-app:b': 'alive'}
         )
-        self.assertIsNone(PushEndpoint.owner('dead'))
 
     def test_a_token_of_another_sender_is_removed(self):
         self.send({
             'elsewhere': messaging.SenderIdMismatchError('Mismatched sender')
         })
 
-        self.assertEqual(PushEndpoint.fetch(2), [])
+        self.assertEqual(devices(2), {})
 
     def test_a_token_is_kept_on_any_other_error(self):
         self.send({
@@ -233,7 +233,7 @@ class DirectSendTestCase(unittest.TestCase):
             'alive': exceptions.UnavailableError('Try again later'),
         })
 
-        self.assertEqual(sorted(PushEndpoint.fetch(1)), ['alive', 'dead'])
+        self.assertEqual(sorted(devices(1).values()), ['alive', 'dead'])
 
     def test_only_the_tokens_that_failed_for_now_are_sent_to_again(self):
         for error in (
@@ -249,7 +249,7 @@ class DirectSendTestCase(unittest.TestCase):
                 })
 
                 self.assertEqual(
-                    stubs.retries, [(7, [(1, 'placement-app:b', 'alive')])]
+                    stubs.retries, [(7, ['alive'])]
                 )
 
     def test_every_token_is_sent_to_again_when_the_call_fails(self):
@@ -257,10 +257,10 @@ class DirectSendTestCase(unittest.TestCase):
                 messaging, 'send_each_for_multicast',
                 side_effect=exceptions.UnknownError('No access token'),
         ):
-            tasks.execute_users_set_push(7, [2])
+            tasks.execute_users_set_push(stubs.notification(7), [2])
 
         self.assertEqual(
-            stubs.retries, [(7, [(2, 'placement-app:c', 'elsewhere')])]
+            stubs.retries, [(7, ['elsewhere'])]
         )
 
     def test_a_sent_push_is_not_sent_again(self):
@@ -281,42 +281,54 @@ class DirectSendTestCase(unittest.TestCase):
         ))
 
     def test_a_token_replaced_since_the_send_is_kept(self):
-        store(1, 'placement-app:a', 'newer')
+        PushDevice.objects.filter(token='dead').update(token='newer')
 
         with mock.patch.object(
                 messaging, 'send_each_for_multicast',
                 side_effect=batch_response({'dead': unregistered()})
         ):
-            tasks.push_to_endpoints(7, [(1, 'placement-app:a', 'dead')])
+            tasks.push_to_tokens(7, ['dead'])
 
-        self.assertEqual(PushEndpoint.fetch_one(1, 'placement-app:a'), 'newer')
+        self.assertEqual(devices(1)['placement-app:a'], 'newer')
 
-    def test_bare_tokens_from_older_tasks_are_still_sent(self):
+    def test_tasks_queued_by_the_previous_version_are_still_sent(self):
         with mock.patch.object(
                 messaging, 'send_each_for_multicast',
                 side_effect=batch_response({'dead': unregistered()})
         ) as send_each_for_multicast:
-            self.assertEqual(
-                tasks.push_to_endpoints(7, ['dead', 'alive']), []
-            )
+            tasks.subset_push(7, [
+                [1, 'placement-app:a', 'dead'], [2, 'placement-app:c', 'elsewhere']
+            ])
 
         self.assertEqual(
-            send_each_for_multicast.call_args.args[0].tokens, ['dead', 'alive']
+            send_each_for_multicast.call_args.args[0].tokens,
+            ['dead', 'elsewhere'],
         )
-        self.assertEqual(len(PushEndpoint.fetch(1)), 2)
+        self.assertEqual(list(devices(1).values()), ['alive'])
 
-    def test_endpoints_from_a_queued_task_arrive_as_lists(self):
-        # Celery serialises the tuples to JSON, which turns them into lists
+    def test_an_app_gets_only_its_own_notifications(self):
+        store(4, 'a', 'browser')
+        store(4, 'b', 'placement', app='placement_and_internship')
+        store(4, 'c', 'noticeboard', app='noticeboard')
+
+        send_each_for_multicast = self.send({}, persons=[4])
+
+        self.assertEqual(
+            send_each_for_multicast.call_args.args[0].tokens,
+            ['browser', 'placement'],
+        )
+
+    def test_a_failed_cleanup_does_not_send_again(self):
         with mock.patch.object(
+                PushDevice.objects, 'filter', side_effect=RuntimeError
+        ), mock.patch.object(
                 messaging, 'send_each_for_multicast',
                 side_effect=batch_response({'dead': unregistered()})
         ):
-            tasks.subset_push(7, [[1, 'placement-app:a', 'dead']])
-
-        self.assertEqual(PushEndpoint.fetch(1), ['alive'])
+            self.assertEqual(tasks.push_to_tokens(7, ['dead']), [])
 
     def test_a_personal_notification_removes_dead_tokens_too(self):
-        notification = types.SimpleNamespace(id=7, data=None)
+        notification = stubs.notification(7)
         notification.save = mock.Mock()
         with mock.patch.object(
                 actions, 'Notification', return_value=notification
@@ -334,10 +346,10 @@ class DirectSendTestCase(unittest.TestCase):
         self.assertEqual(
             sorted(send_each_for_multicast.call_args.args[0].tokens), ['alive', 'dead']
         )
-        self.assertEqual(PushEndpoint.fetch(1), ['alive'])
+        self.assertEqual(list(devices(1).values()), ['alive'])
 
     def test_a_personal_notification_that_failed_is_queued(self):
-        notification = types.SimpleNamespace(id=7, data=None)
+        notification = stubs.notification(7)
         notification.save = mock.Mock()
         busy = batch_response({
             'elsewhere': exceptions.UnavailableError('Try again later')
@@ -356,7 +368,7 @@ class DirectSendTestCase(unittest.TestCase):
 
         self.assertEqual(send_each_for_multicast.call_count, 2)
         self.assertEqual(
-            stubs.retries, [(7, [(2, 'placement-app:c', 'elsewhere')])]
+            stubs.retries, [(7, ['elsewhere'])]
         )
 
 
@@ -391,26 +403,26 @@ class PruneTestCase(unittest.TestCase):
     def test_a_dry_run_lists_the_tokens_and_deletes_nothing(self):
         output, _ = self.run_command(dry_run=True)
 
-        self.assertIn('person 1 under web-session', output)
-        self.assertIn('person 2 under placement-app:b', output)
+        self.assertIn('the dead token of person 1\n', output)
+        self.assertIn('the dead token of person 2\n', output)
+        self.assertNotIn('uninstalled', output)
         self.assertIn('Would delete 2 dead tokens out of 4', output)
-        self.assertEqual(len(PushEndpoint.fetch(1)), 2)
-        self.assertEqual(len(PushEndpoint.fetch(2)), 2)
+        self.assertEqual(len(devices(1)), 2)
+        self.assertEqual(len(devices(2)), 2)
 
     def test_the_tokens_fcm_rejects_are_deleted(self):
         output, _ = self.run_command(dry_run=False)
 
         self.assertEqual(
-            PushEndpoint.fetch_fields(1), {'placement-app:a': 'alive'}
+            devices(1), {'placement-app:a': 'alive'}
         )
-        self.assertIsNone(PushEndpoint.owner('uninstalled'))
         self.assertIn('Deleted 2 dead tokens out of 4', output)
 
     def test_a_token_is_kept_on_any_other_error(self):
         self.run_command(dry_run=False)
 
         self.assertEqual(
-            PushEndpoint.fetch_fields(2), {'placement-app:c': 'unavailable'}
+            devices(2), {'placement-app:c': 'unavailable'}
         )
 
     def test_the_check_is_a_dry_run_send_to_every_token(self):
@@ -439,7 +451,7 @@ class PruneTestCase(unittest.TestCase):
             dry_run=False, side_effect=exceptions.UnavailableError('Down')
         )
 
-        self.assertEqual(len(PushEndpoint.fetch(1)), 2)
+        self.assertEqual(len(devices(1)), 2)
         self.assertIn('4 tokens could not be checked with FCM', errors)
 
 

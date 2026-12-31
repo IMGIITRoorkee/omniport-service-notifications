@@ -1,11 +1,12 @@
+from django.core.exceptions import ValidationError
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from notifications.utils.push_endpoints import (
-    register_endpoint,
-    unregister_endpoint
+from notifications.utils.push_devices import (
+    register_device,
+    unregister_device
 )
 
 
@@ -33,12 +34,13 @@ class FCMToken(APIView):
             else:
                 client_identifier = request.session.session_key
 
-            res = register_endpoint(
+            register_device(
                 person_id=request.person.id,
-                field=client_identifier,
-                token=request.data['token']
+                client_identifier=client_identifier,
+                token=request.data['token'],
+                app=request.data.get('app', '')
             )
-        except KeyError:
+        except (KeyError, ValidationError):
             return Response(
                 data={
                     'success': False,
@@ -49,10 +51,9 @@ class FCMToken(APIView):
 
         return Response(
             data={
-                'success': res,
+                'success': True,
             },
             status=status.HTTP_201_CREATED
-            if res else status.HTTP_400_BAD_REQUEST
         )
 
     def delete(self, request):
@@ -69,9 +70,9 @@ class FCMToken(APIView):
             else:
                 client_identifier = request.session.session_key
             
-            res = unregister_endpoint(
+            unregister_device(
                 person_id=request.person.id,
-                field=client_identifier
+                client_identifier=client_identifier
             )
         except KeyError:
             return Response(
@@ -84,8 +85,7 @@ class FCMToken(APIView):
 
         return Response(
             data={
-                'success': res,
+                'success': True,
             },
             status=status.HTTP_204_NO_CONTENT
-            if res else status.HTTP_400_BAD_REQUEST
         )

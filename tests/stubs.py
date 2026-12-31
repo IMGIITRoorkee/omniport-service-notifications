@@ -5,23 +5,25 @@ The service imports the categories service, the kernel's Person model, a
 celery app and a Redis connection, none of which exist outside a running
 omniport. This module puts small stand-ins for those in sys.modules and loads
 the real modules of this service on top of them. firebase_admin is the real
-library, with its network calls patched by the tests.
+library, with its network calls patched by the tests, and push devices are
+kept in a real database, in memory.
 """
 
 import fnmatch
 import functools
 import importlib
+import importlib.machinery
 import logging
 import pathlib
 import sys
 import types
 
+import django
+import django.apps
 import django.conf
+from django.db import connection, models
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-if not django.conf.settings.configured:
-    django.conf.settings.configure(STATIC_URL='/static/')
 
 # The failures that the tests cause on purpose are logged with tracebacks
 logging.getLogger('notifications').addHandler(logging.NullHandler())
@@ -74,10 +76,8 @@ class FakeRedis:
         return removed
 
     def hgetall(self, key):
+        key = key.decode() if isinstance(key, bytes) else key
         return dict(self.data.get(key, {}))
-
-    def hvals(self, key):
-        return list(self.data.get(key, {}).values())
 
     def lpush(self, key, *values):
         list_ = self.data.setdefault(key, [])
@@ -127,6 +127,10 @@ class Category:
         self.meta = meta
         self.name = name
 
+    @property
+    def app(self):
+        return Category(self.slug.split('__')[0])
+
 
 # The ids of the people who follow each category, as Redis returns them
 followers = {}
@@ -142,10 +146,16 @@ class Roots:
     def root_nodes(self):
         return RootQuerySet(self.rows)
 
+    def filter(self, slug, parent):
+        return RootQuerySet(self.rows).filter(slug)
+
 
 class RootQuerySet(list):
     def filter(self, slug):
         return RootQuerySet(root for root in self if root.slug == slug)
+
+    def exists(self):
+        return bool(self)
 
 
 class SubscriptionTreeSerializer:
@@ -178,6 +188,8 @@ class Notifications:
 
 def _module(name, path=None, **attributes):
     module = types.ModuleType(name)
+    # Django looks for the models of an app through the spec
+    module.__spec__ = importlib.machinery.ModuleSpec(name, None)
     if path is not None:
         module.__path__ = [str(path)]
     module.__dict__.update(attributes)
@@ -213,7 +225,12 @@ def _task(bind=False, **kwargs):
 
 
 _module('django_redis', get_redis_connection=lambda name: redis)
-_module('swapper', load_model=lambda app, model: type(model, (), {}))
+_module(
+    'swapper',
+    load_model=lambda app, model: type(model, (), {}),
+    get_model_name=lambda app, model: f'{app}.{model}',
+    dependency=lambda app, model: (app, '__first__'),
+)
 _module('omniport')
 _module('omniport.celery', celery_app=types.SimpleNamespace(
     task=_task,
@@ -267,6 +284,7 @@ class ModelSerializer:
 
 
 _module('formula_one')
+_module('formula_one.models')
 _module('formula_one.serializers')
 _module('formula_one.serializers.base', ModelSerializer=ModelSerializer)
 _module(
@@ -280,10 +298,53 @@ _module(
 # service account certificate, and the views package because its __init__
 # loads every view.
 _module('notifications', path=ROOT)
-_module('notifications.models', Notification=type('Notification', (), {
-    'objects': Notifications(),
-    'DoesNotExist': Notifications.DoesNotExist,
-}))
+notification_models = _module(
+    'notifications.models',
+    path=ROOT / 'models',
+    Notification=type('Notification', (), {
+        'objects': Notifications(),
+        'DoesNotExist': Notifications.DoesNotExist,
+    }),
+)
+
+django.conf.settings.configure(
+    STATIC_URL='/static/',
+    DATABASES={'default': {
+        'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:',
+    }},
+    DEFAULT_AUTO_FIELD='django.db.models.AutoField',
+    INSTALLED_APPS=[
+        django.apps.AppConfig('kernel', _module('kernel', path=ROOT / 'tests')),
+        django.apps.AppConfig('notifications', sys.modules['notifications']),
+    ],
+    USE_TZ=True,
+)
+django.setup()
+
+
+class TimestampedModel(models.Model):
+    datetime_created = models.DateTimeField(auto_now_add=True)
+    datetime_modified = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        abstract = True
+
+
+class Person(models.Model):
+    class Meta:
+        app_label = 'kernel'
+
+
+_module('formula_one.models.base', Model=TimestampedModel)
+PushDevice = importlib.import_module(
+    'notifications.models.push_device'
+).PushDevice
+notification_models.PushDevice = PushDevice
+
+with connection.schema_editor() as editor:
+    editor.create_model(Person)
+    editor.create_model(PushDevice)
+
 fcm_package = _module('notifications.utils.fcm', path=ROOT / 'utils' / 'fcm')
 _module('notifications.views', path=ROOT / 'views')
 
@@ -294,8 +355,10 @@ for name in (
 ):
     setattr(fcm_package, name, getattr(fcm, name))
 
-push_endpoint = importlib.import_module('notifications.redisdb.push_endpoint')
-push_endpoints = importlib.import_module('notifications.utils.push_endpoints')
+push_devices = importlib.import_module('notifications.utils.push_devices')
+copy_push_devices = importlib.import_module(
+    'notifications.migrations.0005_copy_push_devices'
+)
 tasks = importlib.import_module('notifications.tasks.fcm')
 actions = importlib.import_module('notifications.actions')
 prune = importlib.import_module(
@@ -304,7 +367,15 @@ prune = importlib.import_module(
 serializers = importlib.import_module('notifications.serializers.notification')
 subscription_view = importlib.import_module('notifications.views.subscription')
 
-PushEndpoint = push_endpoint.PushEndpoint
+
+def devices(person_id):
+    """
+    Return the person's tokens by client identifier
+    """
+
+    return dict(PushDevice.objects.filter(
+        person_id=person_id
+    ).values_list('client_identifier', 'token'))
 
 
 def notification(id, data=None, category=None):
@@ -333,4 +404,6 @@ def reset():
     retries.clear()
     Roots.rows = []
     followers.clear()
+    Person.objects.all().delete()
+    Person.objects.bulk_create(Person(id=id) for id in range(1, 5))
     Notifications.rows = {}

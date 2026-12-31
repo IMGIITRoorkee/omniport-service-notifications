@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand
 
-from notifications.redisdb import PushEndpoint
+from notifications.models import PushDevice
 from notifications.utils.fcm import (
     DEAD_TOKEN_ERRORS,
     fcm_validate,
@@ -30,34 +30,28 @@ class Command(BaseCommand):
         dry_run = options['dry_run']
         verb = 'Would delete' if dry_run else 'Deleted'
 
-        endpoints = [
-            (person_id, field, token)
-            for person_id in PushEndpoint.persons()
-            for field, token in PushEndpoint.fetch_fields(person_id).items()
-        ]
+        devices = list(PushDevice.objects.only('person_id', 'token'))
 
         dead = unchecked = 0
-        for i in range(0, len(endpoints), VALIDATE_BATCH_SIZE):
-            batch = endpoints[i:i + VALIDATE_BATCH_SIZE]
-            response = fcm_validate([token for _, _, token in batch])
+        for i in range(0, len(devices), VALIDATE_BATCH_SIZE):
+            batch = devices[i:i + VALIDATE_BATCH_SIZE]
+            response = fcm_validate([device.token for device in batch])
             if response is None:
                 unchecked += len(batch)
                 continue
 
-            for (person_id, field, token), result in zip(
-                    batch, response.responses
-            ):
+            for device, result in zip(batch, response.responses):
                 if isinstance(result.exception, DEAD_TOKEN_ERRORS):
                     dead += 1
                     self.stdout.write(
-                        f'{verb} the dead token of person {person_id} '
-                        f'under {field}'
+                        f'{verb} the dead token of person {device.person_id}'
                     )
                     if not dry_run:
-                        PushEndpoint.remove(person_id, field, token)
+                        # Only if the device has not replaced its token since
+                        PushDevice.objects.filter(token=device.token).delete()
 
         self.stdout.write(
-            f'{verb} {dead} dead tokens out of {len(endpoints)}'
+            f'{verb} {dead} dead tokens out of {len(devices)}'
         )
         if unchecked:
             self.stderr.write(

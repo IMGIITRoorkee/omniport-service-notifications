@@ -3,96 +3,77 @@ from collections import Counter
 
 from omniport.celery import celery_app
 from categories.redisdb import Subscription
-from notifications.models import Notification
-from notifications.redisdb import PushEndpoint, UserNotification
+from notifications.models import Notification, PushDevice
+from notifications.redisdb import UserNotification
 from notifications.utils.fcm import (
     DEAD_TOKEN_ERRORS,
     RETRY_ERRORS,
     fcm_push_multicast,
 )
+from notifications.utils.push_devices import tokens_for
 from notifications.constants import FCM_PUSH_LIMIT
 
 logger = logging.getLogger('notifications')
 
 
-def execute_users_set_push(notification_id, persons):
+def execute_users_set_push(notification, persons):
     """
     Mass push notification trigger function
-    :param notification_id: Notification id
+    :param notification: Notification object
     :param persons: List of user ids
     :return: success/failure
     """
-    # A list of endpoints, independent of type
-    endpoints = list()
 
     # Register in database
     UserNotification.push_multiple(
         persons=persons,
-        notification_id=notification_id
+        notification_id=notification.id
     )
-    for person in persons:
-        endpoints += endpoints_of(person)
 
     res = list()
-    for chunk in _divide_chunks(endpoints):
-        res.append(subset_push.delay(notification_id, chunk))
+    for chunk in _divide_chunks(tokens_for(notification, persons)):
+        res.append(subset_push.delay(notification.id, chunk))
     return all(res)
 
 
-def endpoints_of(person_id):
+def push_to_tokens(notification_id, tokens):
     """
-    List the person's endpoints, each with the person and field it is
-    registered under so that it can be deleted if it turns out to be dead
-    :param person_id: Person's db id
-    :return: list of (person id, field, token)
-    """
-
-    return [
-        (person_id, field, token)
-        for field, token in PushEndpoint.fetch_fields(person_id).items()
-    ]
-
-
-def push_to_endpoints(notification_id, endpoints):
-    """
-    Push to the given endpoints and delete the tokens that FCM reports will
-    never receive a push again
+    Push to the given tokens and delete the ones that FCM reports will never
+    receive a push again
     :param notification_id: Notification id
-    :param endpoints: List of (person id, field, token)
-    :return: the endpoints that failed for now and can be sent to again
+    :param tokens: List of FCM tokens
+    :return: the tokens that failed for now and can be sent to again
     """
 
-    # Tasks queued before endpoints carried their owner hold bare tokens
-    endpoints = [
-        endpoint if isinstance(endpoint, (list, tuple))
-        else (None, None, endpoint)
-        for endpoint in endpoints
+    # Tasks queued by the previous version hold (person id, field, token)
+    tokens = [
+        token if isinstance(token, str) else token[-1] for token in tokens
     ]
-    if not endpoints:
+    if not tokens:
         return []
 
     response = fcm_push_multicast(
         notification_id=notification_id,
-        tokens=[token for _, _, token in endpoints],
+        tokens=tokens,
     )
     if response is None:
-        return endpoints
+        return tokens
 
-    unsent = list()
+    dead, unsent = list(), list()
     errors = Counter()
-    for endpoint, result in zip(endpoints, response.responses):
+    for token, result in zip(tokens, response.responses):
         if result.exception is None:
             continue
 
         if isinstance(result.exception, DEAD_TOKEN_ERRORS):
-            _remove_dead(*endpoint)
+            dead.append(token)
             continue
 
         # Any other error is not the token's fault: an invalid message, for
         # one, fails every token in the batch
         errors[type(result.exception).__name__] += 1
         if isinstance(result.exception, RETRY_ERRORS):
-            unsent.append(endpoint)
+            unsent.append(token)
 
     if errors:
         reasons = ', '.join(
@@ -100,28 +81,21 @@ def push_to_endpoints(notification_id, endpoints):
         )
         logger.warning(
             f'Notification #{notification_id} did not reach '
-            f'{sum(errors.values())} of {len(endpoints)} tokens: {reasons}'
+            f'{sum(errors.values())} of {len(tokens)} tokens: {reasons}'
         )
+
+    # Failing here would send the whole batch again
+    try:
+        PushDevice.objects.filter(token__in=dead).delete()
+    except Exception:
+        logger.exception('Could not delete dead tokens')
 
     return unsent
 
 
-def _remove_dead(person_id, field, token):
-    if person_id is None:
-        return
-
-    try:
-        PushEndpoint.remove(person_id, field, token)
-    except Exception:
-        logger.exception(
-            f'Could not delete a dead token of person {person_id}'
-        )
-
-
-def _divide_chunks(endpoints):
-    length = len(endpoints)
-    for i in range(0, length, FCM_PUSH_LIMIT):
-        yield endpoints[i:i + FCM_PUSH_LIMIT]
+def _divide_chunks(tokens):
+    for i in range(0, len(tokens), FCM_PUSH_LIMIT):
+        yield tokens[i:i + FCM_PUSH_LIMIT]
 
 
 celery_app.control.add_consumer('notifications', reply=True) # Create separate queue for notifications task
@@ -140,7 +114,7 @@ def push_to_followers(notification_id):
         category_slug=notification.category.slug,
         action='notifications',
     )
-    return execute_users_set_push(notification_id, persons)
+    return execute_users_set_push(notification, persons)
 
 
 @celery_app.task(
@@ -149,16 +123,16 @@ def push_to_followers(notification_id):
     autoretry_for=(Exception,),
     max_retries=5
 )
-def subset_push(self, notification_id, endpoints):
+def subset_push(self, notification_id, tokens):
     """
     Batchwise pushing notifications using message-broker
     :param notification_id: Notification id
-    :param endpoints: List of (person id, field, token) less than push limit
+    :param tokens: List of FCM tokens less than push limit
     :return: success/failure
     """
-    unsent = push_to_endpoints(
+    unsent = push_to_tokens(
         notification_id=notification_id,
-        endpoints=endpoints,
+        tokens=tokens,
     )
     # Only these go again, so that nobody gets the push twice
     if unsent:
