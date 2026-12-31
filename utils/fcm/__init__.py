@@ -7,7 +7,8 @@ from notifications.utils.fcm.fcm import (
     DEAD_TOKEN_ERRORS,
     RETRY_ERRORS,
     fcm_push_multicast,
-    fcm_validate
+    fcm_validate,
+    retry_delay
 )
 
 service_account_file = os.path.join(
@@ -22,4 +23,5 @@ __all__ = [
     'RETRY_ERRORS',
     'fcm_push_multicast',
     'fcm_validate',
+    'retry_delay',
 ]

@@ -1,9 +1,12 @@
 import os
 import logging
 
-from firebase_admin import exceptions, messaging
+from firebase_admin import _http_client, exceptions, messaging
 from django.conf import settings
+from urllib3.exceptions import InvalidHeader
+from urllib3.util import Retry
 
+from notifications.constants import FCM_QUOTA_RETRY_DELAY
 from notifications.models import Notification
 
 logger = logging.getLogger('notifications')
@@ -16,10 +19,14 @@ DEAD_TOKEN_ERRORS = (
 
 # Errors that pass on their own, so the same push can be sent again later
 RETRY_ERRORS = (
-    messaging.QuotaExceededError,
+    exceptions.ResourceExhaustedError,
     exceptions.UnavailableError,
     exceptions.InternalError,
 )
+
+# The library would repeat a failed request 4 times within the call, sleeping
+# for as long as FCM asks each time, on top of the retries of the tasks
+_http_client.DEFAULT_RETRY_CONFIG.status = 0
 
 
 def fcm_push_multicast(notification_id, tokens):
@@ -104,6 +111,27 @@ def fcm_push_multicast(notification_id, tokens):
     except Exception:
         logger.exception(f'Could not push notification #{notification_id}')
         return None
+
+
+def retry_delay(error):
+    """
+    Tell how long FCM wants to be left alone after an error
+    :param error: One of RETRY_ERRORS
+    :return: seconds, or 0 if it did not say
+    """
+
+    delay = 0
+    if isinstance(error, exceptions.ResourceExhaustedError):
+        delay = FCM_QUOTA_RETRY_DELAY
+
+    # There is no response when FCM could not be reached
+    if error.http_response is not None:
+        try:
+            delay = Retry().get_retry_after(error.http_response) or delay
+        except InvalidHeader:
+            pass
+
+    return delay
 
 
 def fcm_validate(tokens):
