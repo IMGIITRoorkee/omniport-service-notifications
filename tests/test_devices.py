@@ -6,10 +6,13 @@ firebase_admin 6.2 or later installed, with
     python -m unittest discover --start-directory tests
 """
 
+import importlib
 import unittest
 
 import django.apps
 from django.core.exceptions import ValidationError
+from django.db import models
+from django.db.models.signals import post_delete
 
 import stubs
 from stubs import Category, PushDevice, copy_push_devices, devices
@@ -76,6 +79,31 @@ class RegisterTestCase(unittest.TestCase):
         unregister_device(1, 'install')
 
         self.assertEqual(devices(1), {'other-install': 'other'})
+
+
+class LogoutTestCase(unittest.TestCase):
+    """
+    A browser registers under the key of its session
+    """
+
+    class SessionMap(models.Model):
+        session_key = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = 'session_auth'
+
+    def test_only_the_browser_that_logs_out_is_forgotten(self):
+        stubs.reset()
+        register_device(1, 'session', 'browser')
+        register_device(1, 'install', 'phone')
+
+        importlib.import_module('notifications.signals')
+        post_delete.send(
+            sender=self.SessionMap,
+            instance=self.SessionMap(session_key='session'),
+        )
+
+        self.assertEqual(devices(1), {'install': 'phone'})
 
 
 class CopyTestCase(unittest.TestCase):

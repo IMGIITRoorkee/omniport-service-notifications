@@ -276,7 +276,7 @@ _module('omniport.celery', celery_app=types.SimpleNamespace(
     task=_task,
     control=types.SimpleNamespace(add_consumer=lambda *args, **kwargs: None),
 ))
-_module('categories')
+_module('categories', path=ROOT / 'tests' / 'categories')
 _module(
     'categories.models',
     UserSubscription=None,
@@ -355,6 +355,7 @@ django.conf.settings.configure(
     DEFAULT_AUTO_FIELD='django.db.models.AutoField',
     INSTALLED_APPS=[
         django.apps.AppConfig('kernel', _module('kernel', path=ROOT / 'tests')),
+        django.apps.AppConfig('categories', sys.modules['categories']),
         django.apps.AppConfig('notifications', sys.modules['notifications']),
     ],
     USE_TZ=True,
@@ -380,6 +381,8 @@ PushDevice = importlib.import_module(
     'notifications.models.push_device'
 ).PushDevice
 notification_models.PushDevice = PushDevice
+# Only registered with Django, for the migrations test
+importlib.import_module('notifications.models.notification')
 
 with connection.schema_editor() as editor:
     editor.create_model(Person)
