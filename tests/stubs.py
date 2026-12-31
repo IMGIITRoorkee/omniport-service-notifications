@@ -197,6 +197,20 @@ class Notifications:
         except KeyError:
             raise self.DoesNotExist
 
+    def filter(self, id):
+        return NotificationRow(self.rows[id])
+
+
+class NotificationRow:
+    def __init__(self, row):
+        self.row = row
+
+    def update(self, **changes):
+        for field, value in changes.items():
+            if isinstance(value, models.expressions.CombinedExpression):
+                value = getattr(self.row, field) + value.rhs.value
+            setattr(self.row, field, value)
+
 
 def _module(name, path=None, **attributes):
     module = types.ModuleType(name)
@@ -402,6 +416,8 @@ def notification(id, data=None, category=None):
         category=category or Category('placement_and_internship__results__pla'),
         android_onclick_activity='',
         web_onclick_url='https://channeli.in/',
+        devices_targeted=0,
+        devices_sent=0,
     )
     row.category.app_config = types.SimpleNamespace(
         assets=types.SimpleNamespace(logo='logo.svg'),

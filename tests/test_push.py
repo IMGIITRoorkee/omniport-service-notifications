@@ -318,6 +318,24 @@ class DirectSendTestCase(unittest.TestCase):
             ['browser', 'placement'],
         )
 
+    def counts(self):
+        row = stubs.Notifications.rows[7]
+        return row.devices_targeted, row.devices_sent
+
+    def test_the_targeted_and_sent_devices_are_counted(self):
+        self.send({
+            'dead': unregistered(),
+            'alive': exceptions.UnavailableError('Try again later'),
+        })
+        self.assertEqual(self.counts(), (3, 1))
+
+        with mock.patch.object(
+                messaging, 'send_each_for_multicast',
+                side_effect=batch_response({})
+        ):
+            tasks.subset_push(7, *stubs.retries[0][1:])
+        self.assertEqual(self.counts(), (3, 2))
+
     def test_a_failed_cleanup_does_not_send_again(self):
         with mock.patch.object(
                 PushDevice.objects, 'filter', side_effect=RuntimeError

@@ -10,7 +10,7 @@ from notifications.tasks import (
     subset_push,
 )
 from notifications.redisdb import UserNotification
-from notifications.utils.push_devices import tokens_for
+from notifications.utils.push_devices import target_tokens
 
 Person = swapper.load_model('kernel', 'Person')
 logger = logging.getLogger('notifications')
@@ -88,7 +88,7 @@ def push_notification(
             ).push()
             unsent = push_to_tokens(
                 notification_id=notification.id,
-                tokens=tokens_for(notification, [person]),
+                tokens=target_tokens(notification, [person]),
             )
             if unsent:
                 subset_push.delay(notification.id, unsent)

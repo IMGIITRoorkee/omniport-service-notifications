@@ -1,6 +1,8 @@
 import logging
 from collections import Counter
 
+from django.db.models import F
+
 from omniport.celery import celery_app
 from categories.redisdb import Subscription
 from notifications.models import Notification, PushDevice
@@ -10,7 +12,7 @@ from notifications.utils.fcm import (
     RETRY_ERRORS,
     fcm_push_multicast,
 )
-from notifications.utils.push_devices import tokens_for
+from notifications.utils.push_devices import target_tokens
 from notifications.constants import FCM_PUSH_LIMIT
 
 logger = logging.getLogger('notifications')
@@ -31,7 +33,7 @@ def execute_users_set_push(notification, persons):
     )
 
     res = list()
-    for chunk in _divide_chunks(tokens_for(notification, persons)):
+    for chunk in _divide_chunks(target_tokens(notification, persons)):
         res.append(subset_push.delay(notification.id, chunk))
     return all(res)
 
@@ -84,11 +86,17 @@ def push_to_tokens(notification_id, tokens):
             f'{sum(errors.values())} of {len(tokens)} tokens: {reasons}'
         )
 
+    sent = len(tokens) - len(dead) - sum(errors.values())
     # Failing here would send the whole batch again
     try:
         PushDevice.objects.filter(token__in=dead).delete()
+        Notification.objects.filter(id=notification_id).update(
+            devices_sent=F('devices_sent') + sent
+        )
     except Exception:
-        logger.exception('Could not delete dead tokens')
+        logger.exception(
+            f'Could not record the result of notification #{notification_id}'
+        )
 
     return unsent
 
