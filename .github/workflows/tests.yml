@@ -1,0 +1,45 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Notification tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/checkout@v4
+      with:
+        repository: IMGIITRoorkee/omniport-backend
+        path: backend
+
+    - uses: actions/setup-python@v5
+      with:
+        # The interpreter the django image ships
+        python-version: '3.10'
+
+    - name: Install Poetry
+      run: pipx install poetry==1.8.5
+
+    # Django and firebase-admin are the only packages that the tests do not
+    # stub. The lock file of the backend decides their versions.
+    - name: Install Django and firebase-admin
+      run: |
+        poetry export --directory backend --format constraints.txt --without-hashes --output constraints.txt
+        pip install --constraint constraints.txt django firebase-admin
+
+    # Also fails when a model has changed without a migration
+    - name: Run the test suite
+      run: python -m unittest discover --start-directory tests --verbose
