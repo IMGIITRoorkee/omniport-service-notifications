@@ -56,7 +56,7 @@ def store(person_id, field, token):
 
 class PayloadTestCase(unittest.TestCase):
     """
-    The data map and its title reach both kinds of message
+    The data map and its title reach the message
     """
 
     def setUp(self):
@@ -65,25 +65,13 @@ class PayloadTestCase(unittest.TestCase):
             'placement_and_internship__results__pla', name='Results'
         )
 
-    def topic_message(self, data):
-        stubs.notification(7, data=data, category=self.category)
-        with mock.patch.object(messaging, 'send') as send:
-            self.assertTrue(fcm.fcm_push(7))
-        return send.call_args.args[0]
-
     def multicast_message(self, data):
         stubs.notification(7, data=data, category=self.category)
         with mock.patch.object(
                 messaging, 'send_each_for_multicast', side_effect=batch_response({})
         ) as send_each_for_multicast:
-            self.assertTrue(fcm.fcm_push(7, tokens=['a', 'b']))
+            self.assertIsNotNone(fcm.fcm_push_multicast(7, ['a', 'b']))
         return send_each_for_multicast.call_args.args[0]
-
-    def test_the_topic_message_carries_the_data_map(self):
-        message = self.topic_message(DATA)
-
-        self.assertEqual(message.data, DATA)
-        self.assertEqual(message.topic, self.category.slug)
 
     def test_the_multicast_message_carries_the_data_map(self):
         message = self.multicast_message(DATA)
@@ -92,44 +80,38 @@ class PayloadTestCase(unittest.TestCase):
         self.assertEqual(message.tokens, ['a', 'b'])
 
     def test_the_title_comes_from_the_data_map(self):
-        for message in (
-                self.topic_message(DATA), self.multicast_message(DATA)
-        ):
-            self.assertEqual(message.notification.title, DATA['title'])
+        message = self.multicast_message(DATA)
+
+        self.assertEqual(message.notification.title, DATA['title'])
 
     def test_the_title_falls_back_to_the_category_name(self):
-        message = self.topic_message(None)
+        message = self.multicast_message(None)
 
         self.assertEqual(message.notification.title, 'Results')
         self.assertEqual(message.data, {})
 
     def test_every_value_is_sent_as_a_string(self):
-        message = self.topic_message({'profileId': 4900, 'season': None})
+        message = self.multicast_message({'profileId': 4900, 'season': None})
 
         self.assertEqual(message.data, {'profileId': '4900', 'season': ''})
 
     def test_an_empty_click_action_is_not_sent(self):
-        message = self.topic_message(DATA)
+        message = self.multicast_message(DATA)
 
         self.assertIsNone(message.android.notification.click_action)
 
     def test_ios_plays_the_default_sound(self):
-        message = self.topic_message(DATA)
+        message = self.multicast_message(DATA)
 
         self.assertEqual(message.apns.payload.aps.sound, 'default')
 
     def test_a_failed_send_is_reported(self):
         stubs.notification(7, data=DATA)
         with mock.patch.object(
-                messaging, 'send', side_effect=ValueError('Invalid message')
+                messaging, 'send_each_for_multicast',
+                side_effect=ValueError('Invalid message')
         ):
-            self.assertFalse(fcm.fcm_push(7))
-
-    def test_a_multicast_without_tokens_is_not_sent_to_the_topic(self):
-        stubs.notification(7, data=DATA)
-        with mock.patch.object(messaging, 'send') as send:
-            self.assertIsNone(fcm.fcm_push_multicast(7, []))
-        send.assert_not_called()
+            self.assertIsNone(fcm.fcm_push_multicast(7, ['a']))
 
 
 class SaveTestCase(unittest.TestCase):
@@ -163,6 +145,41 @@ class SaveTestCase(unittest.TestCase):
 
         self.assertIsNone(notification.data)
         notification.save.assert_called_once_with()
+
+
+class FollowersTestCase(unittest.TestCase):
+    """
+    A notification without explicit people reaches those who follow its
+    category, sent to their phones like any other
+    """
+
+    def test_only_the_followers_are_sent_to(self):
+        stubs.reset()
+        category = Category('events__sports')
+        stubs.followers[category.slug] = ['1', '2']
+        store(1, 'a', 'first')
+        store(2, 'b', 'second')
+        store(3, 'c', 'stranger')
+        saved = stubs.notification(7, category=category)
+        saved.save = mock.Mock()
+
+        with mock.patch.object(
+                actions, 'Notification', return_value=saved
+        ), mock.patch.object(
+                messaging, 'send_each_for_multicast',
+                side_effect=batch_response({})
+        ) as send_each_for_multicast:
+            actions.push_notification(template='Body', category=category)
+
+        self.assertEqual(
+            send_each_for_multicast.call_args.args[0].tokens,
+            ['first', 'second'],
+        )
+        self.assertEqual(
+            [key for key in stubs.redis.data if key.endswith(':unread')],
+            ['notifications:user_notification:person:1:unread',
+             'notifications:user_notification:person:2:unread'],
+        )
 
 
 class DirectSendTestCase(unittest.TestCase):
@@ -364,14 +381,11 @@ class PruneTestCase(unittest.TestCase):
                     'elsewhere': messaging.SenderIdMismatchError('Mismatch'),
                     'unavailable': exceptions.UnavailableError('Try later'),
                 }),
-        ) as send_each_for_multicast, mock.patch.object(
-                messaging, 'unsubscribe_from_topic'
-        ) as unsubscribe:
+        ) as send_each_for_multicast:
             prune.Command(stdout=stdout, stderr=stderr).handle(
                 dry_run=dry_run
             )
         self.send_each_for_multicast = send_each_for_multicast
-        self.unsubscribe = unsubscribe
         return stdout.getvalue(), stderr.getvalue()
 
     def test_a_dry_run_lists_the_tokens_and_deletes_nothing(self):
@@ -398,11 +412,6 @@ class PruneTestCase(unittest.TestCase):
         self.assertEqual(
             PushEndpoint.fetch_fields(2), {'placement-app:c': 'unavailable'}
         )
-
-    def test_a_dead_token_is_deleted_without_moving_topics(self):
-        self.run_command(dry_run=False)
-
-        self.unsubscribe.assert_not_called()
 
     def test_the_check_is_a_dry_run_send_to_every_token(self):
         self.run_command(dry_run=False)

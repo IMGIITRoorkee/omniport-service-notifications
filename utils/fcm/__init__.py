@@ -6,10 +6,7 @@ from django.conf import settings
 from notifications.utils.fcm.fcm import (
     DEAD_TOKEN_ERRORS,
     RETRY_ERRORS,
-    fcm_push,
     fcm_push_multicast,
-    fcm_subscribe,
-    fcm_unsubscribe,
     fcm_validate
 )
 
@@ -23,9 +20,6 @@ default_app = firebase_admin.initialize_app(cred)
 __all__ = [
     'DEAD_TOKEN_ERRORS',
     'RETRY_ERRORS',
-    'fcm_subscribe',
-    'fcm_push',
     'fcm_push_multicast',
-    'fcm_unsubscribe',
     'fcm_validate',
 ]

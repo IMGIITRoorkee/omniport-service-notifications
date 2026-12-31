@@ -18,7 +18,8 @@ class Command(BaseCommand):
     help = """Delete the push tokens that FCM reports will never receive a
     push again, found by sending every token a dry run message, which delivers
     nothing. Direct sends already delete the dead tokens they hit, so this
-    catches the ones that only ever get topic pushes. Meant to be run weekly.
+    catches the ones of people who are rarely sent anything. Meant to be run
+    weekly.
     Usage: django-admin prunepushendpoints [--dry-run]
     """
 

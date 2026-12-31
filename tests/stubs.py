@@ -128,24 +128,8 @@ class Category:
         self.name = name
 
 
-class Subscriptions:
-    """
-    The UserSubscription rows, kept as a list of (person id, category, action)
-    """
-
-    rows = []
-
-    def filter(self, person_id, action):
-        return QuerySet(
-            types.SimpleNamespace(person_id=row_person, category=category)
-            for row_person, category, row_action in self.rows
-            if row_person == person_id and row_action == action
-        )
-
-
-class QuerySet(list):
-    def select_related(self, *fields):
-        return self
+# The ids of the people who follow each category, as Redis returns them
+followers = {}
 
 
 class Roots:
@@ -211,11 +195,11 @@ class Retry(Exception):
 retries = []
 
 
-def _task(*args, **kwargs):
+def _task(bind=False, **kwargs):
     def decorate(function):
         task = functools.partial(
             function, types.SimpleNamespace(retry=lambda args: Retry(*args))
-        )
+        ) if bind else functools.partial(function)
 
         def delay(*args):
             try:
@@ -238,7 +222,7 @@ _module('omniport.celery', celery_app=types.SimpleNamespace(
 _module('categories')
 _module(
     'categories.models',
-    UserSubscription=types.SimpleNamespace(objects=Subscriptions()),
+    UserSubscription=None,
     Category=types.SimpleNamespace(objects=Roots()),
 )
 _module('categories.utils')
@@ -256,7 +240,7 @@ _module('rest_framework.response', Response=lambda data=None, status=200: (
 ))
 _module('rest_framework.views', APIView=object)
 _module('categories.redisdb', Subscription=types.SimpleNamespace(
-    fetch_people=lambda category_slug, action: [],
+    fetch_people=lambda category_slug, action: followers[category_slug],
 ))
 
 
@@ -305,8 +289,7 @@ _module('notifications.views', path=ROOT / 'views')
 
 fcm = importlib.import_module('notifications.utils.fcm.fcm')
 for name in (
-        'DEAD_TOKEN_ERRORS', 'RETRY_ERRORS', 'fcm_push',
-        'fcm_push_multicast', 'fcm_subscribe', 'fcm_unsubscribe',
+        'DEAD_TOKEN_ERRORS', 'RETRY_ERRORS', 'fcm_push_multicast',
         'fcm_validate',
 ):
     setattr(fcm_package, name, getattr(fcm, name))
@@ -326,7 +309,7 @@ PushEndpoint = push_endpoint.PushEndpoint
 
 def notification(id, data=None, category=None):
     """
-    Store and return a notification that fcm_push can load
+    Store and return a notification that a task can load
     """
 
     row = types.SimpleNamespace(
@@ -349,5 +332,5 @@ def reset():
     redis.flushall()
     retries.clear()
     Roots.rows = []
-    Subscriptions.rows = []
+    followers.clear()
     Notifications.rows = {}
