@@ -4,13 +4,13 @@ import logging
 from categories.redisdb import Subscription
 from notifications.models import Notification
 from notifications.tasks import (
-    endpoints_of,
     execute_users_set_push,
-    push_to_endpoints,
     push_to_followers,
+    push_to_tokens,
     subset_push,
 )
 from notifications.redisdb import UserNotification
+from notifications.utils.push_devices import tokens_for
 
 Person = swapper.load_model('kernel', 'Person')
 logger = logging.getLogger('notifications')
@@ -82,18 +82,16 @@ def push_notification(
                 person = person.id
 
             _save(notification)
-            all_endpoints = endpoints_of(person)
             UserNotification(
                 person_id=person,
                 notification_id=notification.id
             ).push()
-            if all_endpoints:
-                unsent = push_to_endpoints(
-                    notification_id=notification.id,
-                    endpoints=all_endpoints,
-                )
-                if unsent:
-                    subset_push.delay(notification.id, unsent)
+            unsent = push_to_tokens(
+                notification_id=notification.id,
+                tokens=tokens_for(notification, [person]),
+            )
+            if unsent:
+                subset_push.delay(notification.id, unsent)
             logger.info(
                 f'Personal notification #{notification.id} successfully sent'
             )
@@ -132,7 +130,7 @@ def push_notification(
 
         _save(notification)
         _ = execute_users_set_push(
-            notification_id=notification.id,
+            notification=notification,
             persons=persons
         )
         logger.info(
