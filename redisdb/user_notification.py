@@ -33,7 +33,7 @@ class UserNotification:
         )
         if self.unread:
             pipe.lpush(
-                f'notifications:person:{self.person}:unread',
+                f'{self.key_prefix}:{self.person}:unread',
                 self.notification
             )
 
