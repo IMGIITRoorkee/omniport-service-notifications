@@ -25,7 +25,9 @@ def register_endpoint(person_id, field, token):
     if owner is not None and owner != (person_id, field):
         previous_person_id, previous_field = owner
         PushEndpoint.remove(previous_person_id, previous_field, token)
-        _leave(token, joined_topics(previous_person_id))
+        # Under a new field of the same person it is still in the right topics
+        if previous_person_id != person_id:
+            _leave(token, joined_topics(previous_person_id))
 
     # A refreshed token replaces the old one, which leaves the topics
     previous_token = PushEndpoint.fetch_one(person_id, field)
@@ -56,7 +58,11 @@ def unregister_endpoint(person_id, field):
     """
 
     token = PushEndpoint.fetch_one(person_id, field)
-    if token is not None:
+    # A token registered again since, under another field, keeps its topics
+    if (
+        token is not None
+        and PushEndpoint.owner(token) in (None, (person_id, field))
+    ):
         _leave(token, joined_topics(person_id))
 
     return PushEndpoint.delete(person_id, field)

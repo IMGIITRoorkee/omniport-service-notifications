@@ -163,6 +163,15 @@ class RegisterEndpointTestCase(TopicTestCase):
             PushEndpoint.fetch_fields(1), {'placement-app:b': 'token'}
         )
 
+    def test_a_token_moved_to_another_field_keeps_its_topics(self):
+        # Nothing would join it to the topics that are not marked true again
+        push_endpoints.register_endpoint(1, 'placement-app:a', 'token')
+        self.reset_calls()
+
+        push_endpoints.register_endpoint(1, 'placement-app:b', 'token')
+
+        self.assertEqual(self.moves(self.unsubscribe), [])
+
     def test_a_refreshed_token_takes_the_old_one_out_of_the_topics(self):
         push_endpoints.register_endpoint(1, 'placement-app:a', 'old')
         self.reset_calls()
@@ -223,6 +232,19 @@ class UnregisterEndpointTestCase(TopicTestCase):
         )
         self.assertIsNone(PushEndpoint.owner('token'))
         self.assertEqual(PushEndpoint.owner('other'), (1, 'placement-app:b'))
+
+    def test_a_token_registered_again_elsewhere_keeps_its_topics(self):
+        # Entries from before owners were recorded are not taken away when
+        # the token is posted again, so two fields can hold the same one
+        stubs.redis.hset(
+            'notifications:push_endpoint:person:1', 'old-field', 'token'
+        )
+
+        push_endpoints.unregister_endpoint(1, 'old-field')
+
+        self.assertEqual(self.moves(self.unsubscribe), [])
+        self.assertIsNone(PushEndpoint.fetch_one(1, 'old-field'))
+        self.assertEqual(PushEndpoint.owner('token'), (1, 'placement-app:a'))
 
     def test_an_unknown_field_moves_nothing(self):
         self.assertTrue(
