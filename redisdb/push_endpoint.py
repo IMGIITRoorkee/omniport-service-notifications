@@ -98,7 +98,6 @@ class PushEndpoint:
         results = client.hvals(
             f'{cls.key_prefix}:{person_id}',
         )
-        print(f'{person_id} {results}')
         if results:
             return [s.decode('utf-8') for s in results]
         else:

@@ -3,39 +3,16 @@ from collections import Counter
 
 from omniport.celery import celery_app
 from categories.redisdb import Subscription
+from notifications.models import Notification
 from notifications.redisdb import PushEndpoint, UserNotification
 from notifications.utils.fcm import (
     DEAD_TOKEN_ERRORS,
     RETRY_ERRORS,
-    fcm_push,
     fcm_push_multicast,
 )
 from notifications.constants import FCM_PUSH_LIMIT
 
 logger = logging.getLogger('notifications')
-
-
-def execute_topic_push(notification):
-    """
-    Topic push notification trigger function
-    :param notification: notification to send
-    :return: success/failure
-    """
-
-    category = notification.category.slug
-
-    users = Subscription.fetch_people(
-        category_slug=category,
-        action='notifications'
-    )
-
-    # Register in (redis)database
-    UserNotification.push_multiple(
-        persons=users,
-        notification_id=notification.id
-    )
-
-    return fcm_push(notification.id)
 
 
 def execute_users_set_push(notification_id, persons):
@@ -150,6 +127,22 @@ def _divide_chunks(endpoints):
 celery_app.control.add_consumer('notifications', reply=True) # Create separate queue for notifications task
 
 # Queue
+@celery_app.task(queue='notifications')
+def push_to_followers(notification_id):
+    """
+    Push a notification to everyone who follows its category
+    :param notification_id: Notification id
+    :return: success/failure
+    """
+
+    notification = Notification.objects.get(id=notification_id)
+    persons = Subscription.fetch_people(
+        category_slug=notification.category.slug,
+        action='notifications',
+    )
+    return execute_users_set_push(notification_id, persons)
+
+
 @celery_app.task(
     bind=True,
     queue='notifications',

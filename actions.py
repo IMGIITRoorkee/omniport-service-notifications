@@ -5,9 +5,9 @@ from categories.redisdb import Subscription
 from notifications.models import Notification
 from notifications.tasks import (
     endpoints_of,
-    execute_topic_push,
     execute_users_set_push,
     push_to_endpoints,
+    push_to_followers,
     subset_push,
 )
 from notifications.redisdb import UserNotification
@@ -140,13 +140,12 @@ def push_notification(
         )
         return notification
 
-    if not (is_personalised and has_custom_users_target):
-        _save(notification)
-        _ = execute_topic_push(notification)
-        logger.info(
-            f'Topic notification #{notification.id} successfully sent'
-        )
-
+    _save(notification)
+    push_to_followers.delay(notification.id)
+    logger.info(
+        f'Notification #{notification.id} queued for the followers of '
+        f'{category.slug}'
+    )
     return notification
 
 
