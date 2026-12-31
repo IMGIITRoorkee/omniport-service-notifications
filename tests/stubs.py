@@ -85,6 +85,18 @@ class FakeRedis:
             list_.insert(0, self._bytes(value))
         return len(list_)
 
+    def llen(self, key):
+        return len(self.data.get(key, []))
+
+    def lrange(self, key, start, end):
+        return self.data.get(key, [])[start:None if end == -1 else end + 1]
+
+    def lrem(self, key, count, value):
+        kept = [v for v in self.data.get(key, []) if v != self._bytes(value)]
+        removed = self.llen(key) - len(kept)
+        self.data[key] = kept
+        return removed
+
     def scan_iter(self, match='*'):
         for key in list(self.data):
             if fnmatch.fnmatchcase(key, match):
